@@ -1,0 +1,272 @@
+name: Build RAX300011M NANO Passwall2 Standard
+on: workflow_dispatch
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Setup Environment
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          
+          # Force replace Azure mirror with official Ubuntu stable mirror
+          sudo sed -i 's/azure.archive.ubuntu.com/archive.ubuntu.com/g' /etc/apt/sources.list
+          
+          sudo apt-get update
+          sudo apt-get install -y build-essential libncurses5-dev zlib1g-dev gawk git gettext libssl-dev xsltproc rsync wget unzip python3 curl jq zstd fakeroot
+          
+      - name: Download Image Builder
+        run: |
+          wget https://downloads.immortalwrt.org/releases/24.10.0/targets/mediatek/filogic/immortalwrt-imagebuilder-24.10.0-mediatek-filogic.Linux-x86_64.tar.zst
+          tar -xf immortalwrt-imagebuilder-24.10.0-mediatek-filogic.Linux-x86_64.tar.zst
+          mv immortalwrt-imagebuilder-24.10.0-mediatek-filogic.Linux-x86_64 openwrt-ib
+          
+      - name: Dynamically Fetch PassWall2 Only
+        run: |
+          mkdir -p openwrt-ib/custom_packages
+          cd openwrt-ib/custom_packages
+          
+          # Fetch with GitHub token to prevent API rate limits
+          LATEST_API=$(curl -sL -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" https://api.github.com/repos/Openwrt-Passwall/openwrt-passwall2/releases/latest)
+          
+          # Safely extract URLs using jq
+          DL_APP=$(echo "$LATEST_API" | jq -r '.assets[] | select(.name | test("luci-app-passwall2_.*all\\.ipk")) | .browser_download_url' | head -n 1)
+          DL_LANG=$(echo "$LATEST_API" | jq -r '.assets[] | select(.name | test("luci-i18n-passwall2-zh-cn.*all\\.ipk")) | .browser_download_url' | head -n 1)
+          
+          if [ -n "$DL_APP" ] && [ -n "$DL_LANG" ]; then
+            wget -q "$DL_APP"
+            wget -q "$DL_LANG"
+          else
+            echo "Error: Failed to fetch Passwall download URLs. Exiting."
+            exit 1
+          fi
+          
+          for f in *.ipk; do
+            if [ -f "$f" ]; then
+              tar -xzO -f "$f" ./control.tar.gz | tar -xzO ./control >> Packages
+              echo "Filename: $f" >> Packages
+              echo "Size: $(stat -c%s "$f")" >> Packages
+              echo "MD5Sum: $(md5sum "$f" | cut -d' ' -f1)" >> Packages
+              echo "SHA256sum: $(sha256sum "$f" | cut -d' ' -f1)" >> Packages
+              echo "" >> Packages
+            fi
+          done
+          gzip -c Packages > Packages.gz
+          cd ..
+          
+          echo "src/gz custom_repo file://$(pwd)/custom_packages" >> repositories.conf
+          sed -i 's/option check_signature/# option check_signature/g' repositories.conf
+          
+      - name: Formulate Ultimate Init Script
+        run: |
+          mkdir -p files/etc/uci-defaults
+          mkdir -p files/etc/hotplug.d/iface
+          
+          cat > files/etc/hotplug.d/iface/99-timezone-sync <<'EOF'
+          #!/bin/sh
+          [ "$ACTION" = "ifup" ] && [ "$INTERFACE" = "wan" ] || exit 0
+          
+          (
+              for i in $(seq 1 12); do
+                  GEO_DATA=$(curl -s -m 5 http://ip-api.com/json/)
+                  CC=$(echo "$GEO_DATA" | jq -r '.countryCode')
+                  TZ=$(echo "$GEO_DATA" | jq -r '.timezone')
+                  
+                  if [ "$CC" != "null" ] && [ -n "$CC" ]; then
+                      CURRENT_CC=$(uci -q get system.@system[0].stealth_country)
+                      
+                      if [ "$CURRENT_CC" != "$CC" ]; then
+                          uci set system.@system[0].stealth_country="$CC"
+                          
+                          uci set system.@system[0].zonename="$TZ"
+                          case "$TZ" in
+                              *Hong_Kong*|*Taipei*|*Singapore*|*Shanghai*|*Macau*) uci set system.@system[0].timezone='HKT-8' ;;
+                              *Tokyo*|*Seoul*) uci set system.@system[0].timezone='JST-9' ;;
+                              *Bangkok*|*Jakarta*|*Ho_Chi_Minh*) uci set system.@system[0].timezone='ICT-7' ;;
+                              *) uci set system.@system[0].timezone='UTC' ;;
+                          esac
+                          
+                          case "$CC" in
+                              TH) POOL="14:4F:8A|AIS 00:66:4B|True_WiFi 88:F7:C7|3BB E8:48:B8|TP-Link F8:32:E4|ASUS" ;;
+                              JP) POOL="00:1F:67|NTT 00:25:DC|KDDI 14:0C:76|SoftBank F8:32:E4|ASUS CC:E1:D5|Buffalo" ;;
+                              TW) POOL="00:1D:AA|Chunghwa 00:0E:E8|Kbro E8:48:B8|TP-Link F8:32:E4|ASUS" ;;
+                              HK) POOL="18:1E:78|Netvigator C0:06:C3|HKBN CC:1A:FA|PCCW F8:32:E4|ASUS" ;;
+                              KR) POOL="00:17:C4|KT_GiGA 00:27:10|SK_WiFi 00:08:9F|U+Net F8:32:E4|ASUS" ;;
+                              SG) POOL="00:0B:0E|Singtel 00:26:B0|StarHub E8:48:B8|TP-Link F8:32:E4|ASUS" ;;
+                              *) POOL="E8:48:B8|TP-Link F8:32:E4|ASUS C4:3D:C7|NETGEAR C4:41:1E|Linksys" ;;
+                          esac
+                          
+                          POOL_COUNT=$(echo "$POOL" | wc -w)
+                          
+                          IDX_1=$(( $(hexdump -n 2 -e '"%u"' /dev/urandom) % POOL_COUNT + 1 ))
+                          IDX_2=$(( $(hexdump -n 2 -e '"%u"' /dev/urandom) % POOL_COUNT + 1 ))
+                          IDX_3=$(( $(hexdump -n 2 -e '"%u"' /dev/urandom) % POOL_COUNT + 1 ))
+          
+                          VENDOR_1=$(echo $POOL | awk -v r=$IDX_1 '{print $r}')
+                          VENDOR_2=$(echo $POOL | awk -v r=$IDX_2 '{print $r}')
+                          VENDOR_3=$(echo $POOL | awk -v r=$IDX_3 '{print $r}')
+          
+                          OUI_1=$(echo $VENDOR_1 | cut -d'|' -f1)
+                          NAME_1=$(echo $VENDOR_1 | cut -d'|' -f2)
+                          OUI_2=$(echo $VENDOR_2 | cut -d'|' -f1)
+                          NAME_2=$(echo $VENDOR_2 | cut -d'|' -f2)
+                          OUI_3=$(echo $VENDOR_3 | cut -d'|' -f1)
+                          NAME_3=$(echo $VENDOR_3 | cut -d'|' -f2)
+          
+                          TAIL_1=$(hexdump -n 3 -e '3/1 "%02X:"' /dev/urandom | sed 's/:$//')
+                          TAIL_2=$(hexdump -n 3 -e '3/1 "%02X:"' /dev/urandom | sed 's/:$//')
+                          TAIL_3=$(hexdump -n 3 -e '3/1 "%02X:"' /dev/urandom | sed 's/:$//')
+          
+                          SSID_HEX1=$(hexdump -n 2 -e '2/1 "%02X"' /dev/urandom)
+                          SSID_HEX2=$(hexdump -n 2 -e '2/1 "%02X"' /dev/urandom)
+                          SSID_HEX3=$(hexdump -n 2 -e '2/1 "%02X"' /dev/urandom)
+          
+                          uci set wireless.default_radio0.macaddr="${OUI_1}:${TAIL_1}"
+                          uci set wireless.default_radio1.macaddr="${OUI_2}:${TAIL_2}"
+                          uci set wireless.extra_radio0.macaddr="${OUI_3}:${TAIL_3}"
+          
+                          uci set wireless.default_radio0.ssid="${NAME_1}_${SSID_HEX1}"
+                          uci set wireless.default_radio1.ssid="${NAME_2}_${SSID_HEX2}_5G"
+                          uci set wireless.extra_radio0.ssid="${NAME_3}_${SSID_HEX3}_EXT"
+                          
+                          uci commit wireless
+                          uci commit system
+                          
+                          /etc/init.d/system restart
+                          wifi reload
+                      fi
+                      break
+                  fi
+                  sleep 10
+              done
+          ) &
+          EOF
+          chmod +x files/etc/hotplug.d/iface/99-timezone-sync
+          
+          cat > files/etc/uci-defaults/99-ultimate-init <<'EOF'
+          #!/bin/sh
+          
+          uci set dropbear.@dropbear[0].PasswordAuth='1'
+          uci set dropbear.@dropbear[0].RootPasswordAuth='1'
+          uci commit dropbear
+          
+          echo "net.ipv6.conf.all.disable_ipv6=1" >> /etc/sysctl.conf
+          echo "net.ipv6.conf.default.disable_ipv6=1" >> /etc/sysctl.conf
+          sysctl -p 2>/dev/null
+          uci set dhcp.lan.dhcpv6='disabled'
+          uci set dhcp.lan.ra='disabled'
+          uci set dhcp.lan.ndp='disabled'
+          uci delete network.wan6 2>/dev/null
+          uci commit
+          
+          uci set system.@system[0].zonename='Asia/Hong_Kong'
+          uci set system.@system[0].timezone='HKT-8'
+          
+          uci delete system.ntp.server
+          uci add_list system.ntp.server='hk.pool.ntp.org'
+          uci add_list system.ntp.server='time.windows.com'
+          uci add_list system.ntp.server='time.apple.com'
+          uci commit system
+          
+          uci set wireless.default_radio0.isolate='1'
+          uci set wireless.default_radio1.isolate='1'
+          
+          uci set wireless.extra_radio0=wifi-iface
+          uci set wireless.extra_radio0.device='radio0'
+          uci set wireless.extra_radio0.network='lan'
+          uci set wireless.extra_radio0.mode='ap'
+          uci set wireless.extra_radio0.isolate='1'
+          
+          WIFI_ENC=$(uci -q get wireless.default_radio0.encryption)
+          WIFI_KEY=$(uci -q get wireless.default_radio0.key)
+          [ -n "$WIFI_ENC" ] && uci set wireless.extra_radio0.encryption="$WIFI_ENC"
+          [ -n "$WIFI_KEY" ] && uci set wireless.extra_radio0.key="$WIFI_KEY"
+          
+          VENDOR_POOL="18:1E:78|Netvigator C0:06:C3|HKBN CC:1A:FA|PCCW F8:32:E4|ASUS C4:3D:C7|NETGEAR"
+          
+          IDX_1=$(( $(hexdump -n 2 -e '"%u"' /dev/urandom) % 5 + 1 ))
+          IDX_2=$(( $(hexdump -n 2 -e '"%u"' /dev/urandom) % 5 + 1 ))
+          IDX_3=$(( $(hexdump -n 2 -e '"%u"' /dev/urandom) % 5 + 1 ))
+          
+          VENDOR_1=$(echo $VENDOR_POOL | awk -v r=$IDX_1 '{print $r}')
+          VENDOR_2=$(echo $VENDOR_POOL | awk -v r=$IDX_2 '{print $r}')
+          VENDOR_3=$(echo $VENDOR_POOL | awk -v r=$IDX_3 '{print $r}')
+          
+          OUI_1=$(echo $VENDOR_1 | cut -d'|' -f1)
+          NAME_1=$(echo $VENDOR_1 | cut -d'|' -f2)
+          OUI_2=$(echo $VENDOR_2 | cut -d'|' -f1)
+          NAME_2=$(echo $VENDOR_2 | cut -d'|' -f2)
+          OUI_3=$(echo $VENDOR_3 | cut -d'|' -f1)
+          NAME_3=$(echo $VENDOR_3 | cut -d'|' -f2)
+          
+          TAIL_1=$(hexdump -n 3 -e '3/1 "%02X:"' /dev/urandom | sed 's/:$//')
+          TAIL_2=$(hexdump -n 3 -e '3/1 "%02X:"' /dev/urandom | sed 's/:$//')
+          TAIL_3=$(hexdump -n 3 -e '3/1 "%02X:"' /dev/urandom | sed 's/:$//')
+          
+          SSID_HEX1=$(hexdump -n 2 -e '2/1 "%02X"' /dev/urandom)
+          SSID_HEX2=$(hexdump -n 2 -e '2/1 "%02X"' /dev/urandom)
+          SSID_HEX3=$(hexdump -n 2 -e '2/1 "%02X"' /dev/urandom)
+          
+          uci set wireless.default_radio0.macaddr="${OUI_1}:${TAIL_1}"
+          uci set wireless.default_radio1.macaddr="${OUI_2}:${TAIL_2}"
+          uci set wireless.extra_radio0.macaddr="${OUI_3}:${TAIL_3}"
+          
+          uci set wireless.default_radio0.ssid="${NAME_1}_${SSID_HEX1}"
+          uci set wireless.default_radio1.ssid="${NAME_2}_${SSID_HEX2}_5G"
+          uci set wireless.extra_radio0.ssid="${NAME_3}_${SSID_HEX3}_EXT"
+          
+          uci set wireless.default_radio0.encryption='psk2'
+          uci set wireless.default_radio0.key='77582588'
+          uci set wireless.default_radio1.encryption='psk2'
+          uci set wireless.default_radio1.key='77582588'
+          uci set wireless.extra_radio0.encryption='psk2'
+          uci set wireless.extra_radio0.key='77582588'
+          
+          uci commit wireless
+          
+          RANDOM_IP_2=$(( $(hexdump -n 2 -e '"%u"' /dev/urandom) % 254 + 1 ))
+          RANDOM_IP_3=$(( $(hexdump -n 2 -e '"%u"' /dev/urandom) % 254 + 1 ))
+          uci set network.lan.ipaddr="10.${RANDOM_IP_2}.${RANDOM_IP_3}.1"
+          uci commit network
+          
+          uci set firewall.@defaults[0].flow_offloading='1'
+          uci set firewall.@defaults[0].flow_offloading_hw='0'
+          uci commit firewall
+          
+          /etc/init.d/irqbalance enable
+          
+          echo "net.netfilter.nf_conntrack_max=131072" >> /etc/sysctl.conf
+          echo "net.core.default_qdisc=fq" >> /etc/sysctl.conf
+          echo "net.ipv4.tcp_congestion_control=bbr" >> /etc/sysctl.conf
+          echo "net.netfilter.nf_conntrack_udp_timeout_stream=180" >> /etc/sysctl.conf
+          sysctl -p 2>/dev/null
+          
+          uci set system.@system[0].zram_comp_algo='zstd'
+          uci set system.@system[0].zram_size_mb='256'
+          echo "05 04 * * * sync; echo 3 > /proc/sys/vm/drop_caches; find /tmp -type f -name '*.log' -exec rm -f {} + 2>/dev/null" >> /etc/crontabs/root
+          
+          /etc/init.d/cron enable
+          uci commit system
+          
+          exit 0
+          EOF
+          chmod +x files/etc/uci-defaults/99-ultimate-init
+          
+      - name: Build Firmware
+        run: |
+          cd openwrt-ib
+          sed -i 's/$(OPKG) install/$(OPKG) --force-overwrite --force-maintainer --force-depends install/g' Makefile
+          
+          # Cleaned up redundant sed logic
+          PACKAGES="luci luci-base luci-i18n-base-zh-cn luci-app-passwall2 luci-i18n-passwall2-zh-cn xray-core v2ray-geoip v2ray-geosite tcping unzip jq chinadns-ng dns2tcp dns2socks kmod-nft-tproxy kmod-nft-socket iptables-mod-tproxy kmod-ipt-tproxy iptables-mod-socket ipset zram-swap kmod-tcp-bbr sing-box haproxy ca-bundle ca-certificates irqbalance luci-app-cpufreq -odhcp6c -odhcpd-ipv6only -ipv6helper"
+          
+          make image PROFILE="cmcc_rax3000m" PACKAGES="$PACKAGES" FILES="../files"
+          
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RAX3000M-NANO-Passwall2-ULTIMATE
+          path: openwrt-ib/bin/targets/mediatek/filogic/*sysupgrade.*
+          retention-days: 1
